@@ -1,126 +1,253 @@
-import os
-import secrets
+"""
+LinkedIn Post Agent
+-------------------
+Streamlit app that uses Groq to write LinkedIn posts and the LinkedIn REST API
+(OAuth 2.0 + Posts API) to publish them.
+
+Modes
+  * Review mode : generate -> edit -> preview -> publish
+  * Auto mode   : one click = pick topic -> generate -> publish
+"""
+
+import hashlib
+import hmac
+import random
+import re
+import secrets as pysecrets
+import time
+from datetime import datetime
 from urllib.parse import urlencode
 
 import requests
 import streamlit as st
 from groq import Groq
 
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
 st.set_page_config(page_title="LinkedIn Post Agent", page_icon="💼", layout="wide")
 
-LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
-LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
-LINKEDIN_USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
-LINKEDIN_POST_URL = "https://api.linkedin.com/rest/posts"
+LI_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
+LI_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
+LI_USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
+LI_POSTS_URL = "https://api.linkedin.com/rest/posts"
+LI_SCOPES = "openid profile w_member_social"
+MAX_POST_CHARS = 3000
 
-DEFAULT_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-DEFAULT_LINKEDIN_VERSION = os.getenv("LINKEDIN_VERSION", "202609")
+TONES = [
+    "Professional",
+    "Conversational",
+    "Inspirational",
+    "Storytelling",
+    "Thought leadership",
+    "Humorous (light)",
+    "Educational",
+    "Bold / contrarian",
+]
+LENGTHS = {
+    "Short (~400 chars)": 400,
+    "Medium (~900 chars)": 900,
+    "Long (~1,600 chars)": 1600,
+}
 
 
-def get_secret(name: str, default: str = "") -> str:
-    """Read Streamlit secrets first, then environment variables."""
+def cfg(key: str, default=None):
+    """Read a value from .streamlit/secrets.toml."""
     try:
-        value = st.secrets.get(name, "")
+        return st.secrets[key]
     except Exception:
-        value = ""
-    return str(value or os.getenv(name, default))
+        return default
 
 
-def generate_post(
-    api_key: str,
-    model: str,
-    topic: str,
-    audience: str,
-    goal: str,
-    tone: str,
-    length: str,
-    call_to_action: str,
-    hashtags: bool,
-    extra_context: str,
-) -> str:
-    client = Groq(api_key=api_key)
-
-    hashtag_instruction = (
-        "Add 3 to 5 relevant hashtags at the end."
-        if hashtags
-        else "Do not add hashtags."
-    )
-    prompt = f"""
-Create one polished LinkedIn post.
-
-Topic: {topic or "Choose a useful professional topic based on the context"}
-Target audience: {audience}
-Purpose: {goal}
-Tone: {tone}
-Length: {length}
-Call to action: {call_to_action or "Use a natural, relevant closing question or invitation."}
-Additional context: {extra_context or "None"}
-Hashtags: {hashtag_instruction}
-
-Writing requirements:
-- Write in a natural, credible human voice.
-- Start with a strong but not clickbait opening.
-- Use short paragraphs and readable spacing.
-- Make the post useful, specific, and engaging.
-- Avoid fabricated statistics, claims, quotes, and personal experiences.
-- Do not mention that an AI wrote the post.
-- Return only the post text, with no title or explanation.
-"""
-    result = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are an expert LinkedIn content strategist and editor. "
-                    "Write authentic professional posts. Never invent facts or "
-                    "pretend the user personally experienced something."
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.75,
-        max_tokens=1200,
-    )
-    return result.choices[0].message.content.strip()
+# --------------------------------------------------------------------------
+# Session state
+# --------------------------------------------------------------------------
+defaults = {
+    "access_token": cfg("LINKEDIN_ACCESS_TOKEN"),
+    "member_urn": None,
+    "member_name": None,
+    "draft": "",
+    "history": [],
+}
+for k, v in defaults.items():
+    st.session_state.setdefault(k, v)
 
 
-def exchange_code_for_token(
-    code: str, client_id: str, client_secret: str, redirect_uri: str
-) -> dict:
-    response = requests.post(
-        LINKEDIN_TOKEN_URL,
+# --------------------------------------------------------------------------
+# OAuth helpers (state is HMAC-signed because Streamlit loses session_state
+# when LinkedIn redirects back to the app)
+# --------------------------------------------------------------------------
+def make_state() -> str:
+    ts = str(int(time.time()))
+    nonce = pysecrets.token_urlsafe(8)
+    payload = f"{ts}.{nonce}"
+    sig = hmac.new(
+        cfg("LINKEDIN_CLIENT_SECRET", "").encode(), payload.encode(), hashlib.sha256
+    ).hexdigest()[:24]
+    return f"{payload}.{sig}"
+
+
+def verify_state(state: str, max_age: int = 600) -> bool:
+    try:
+        ts, nonce, sig = state.split(".")
+        payload = f"{ts}.{nonce}"
+        expected = hmac.new(
+            cfg("LINKEDIN_CLIENT_SECRET", "").encode(), payload.encode(), hashlib.sha256
+        ).hexdigest()[:24]
+        return hmac.compare_digest(sig, expected) and (time.time() - int(ts)) < max_age
+    except Exception:
+        return False
+
+
+def build_login_url() -> str:
+    params = {
+        "response_type": "code",
+        "client_id": cfg("LINKEDIN_CLIENT_ID"),
+        "redirect_uri": cfg("LINKEDIN_REDIRECT_URI"),
+        "state": make_state(),
+        "scope": LI_SCOPES,
+    }
+    return f"{LI_AUTH_URL}?{urlencode(params)}"
+
+
+def exchange_code_for_token(code: str) -> str:
+    resp = requests.post(
+        LI_TOKEN_URL,
         data={
             "grant_type": "authorization_code",
             "code": code,
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "redirect_uri": redirect_uri,
+            "client_id": cfg("LINKEDIN_CLIENT_ID"),
+            "client_secret": cfg("LINKEDIN_CLIENT_SECRET"),
+            "redirect_uri": cfg("LINKEDIN_REDIRECT_URI"),
         },
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         timeout=30,
     )
-    response.raise_for_status()
-    return response.json()
+    if resp.status_code != 200:
+        raise RuntimeError(f"Token exchange failed ({resp.status_code}): {resp.text}")
+    return resp.json()["access_token"]
 
 
-def get_linkedin_member(access_token: str) -> dict:
-    response = requests.get(
-        LINKEDIN_USERINFO_URL,
-        headers={"Authorization": f"Bearer {access_token}"},
-        timeout=30,
+def fetch_member_profile(token: str) -> dict:
+    resp = requests.get(
+        LI_USERINFO_URL, headers={"Authorization": f"Bearer {token}"}, timeout=30
     )
-    response.raise_for_status()
-    return response.json()
+    if resp.status_code != 200:
+        raise RuntimeError(f"Could not read profile ({resp.status_code}): {resp.text}")
+    return resp.json()
 
 
-def publish_post(
-    access_token: str, author_urn: str, commentary: str, api_version: str
-) -> requests.Response:
+def handle_oauth_callback():
+    """Runs when LinkedIn redirects back with ?code=...&state=..."""
+    qp = st.query_params
+    if "error" in qp:
+        st.error(f"LinkedIn login error: {qp.get('error_description', qp['error'])}")
+        st.query_params.clear()
+        return
+    if "code" in qp:
+        if not verify_state(qp.get("state", "")):
+            st.error("Invalid or expired OAuth state. Please log in again.")
+            st.query_params.clear()
+            return
+        try:
+            token = exchange_code_for_token(qp["code"])
+            st.session_state.access_token = token
+        except Exception as e:
+            st.error(str(e))
+        finally:
+            st.query_params.clear()
+
+
+def ensure_member():
+    """Load the member URN for the current token (cached in session)."""
+    if st.session_state.access_token and not st.session_state.member_urn:
+        try:
+            info = fetch_member_profile(st.session_state.access_token)
+            st.session_state.member_urn = f"urn:li:person:{info['sub']}"
+            st.session_state.member_name = info.get("name", "LinkedIn member")
+        except Exception as e:
+            st.session_state.access_token = None
+            st.error(f"{e}\n\nYour token may be expired. Please log in again.")
+
+
+# --------------------------------------------------------------------------
+# Groq: post generation
+# --------------------------------------------------------------------------
+SYSTEM_PROMPT = """You are an expert LinkedIn ghostwriter.
+Write ONE ready-to-publish LinkedIn post.
+
+Rules:
+- Start with a strong hook in the first line (it shows before "see more").
+- Use short paragraphs and blank lines for readability.
+- Plain text only. NO markdown (no **bold**, no # headings, no bullet syntax other than "•" or "-").
+- Be specific and concrete. Avoid clichés like "I'm thrilled to announce" and generic filler.
+- Never invent statistics, quotes, or personal facts. If you lack facts, write from a general-insight perspective.
+- Output ONLY the post text. No preface, no explanation, no surrounding quotes."""
+
+
+def generate_post(topic, tone, audience, length_label, language, hashtags, emojis,
+                  cta, extra) -> str:
+    api_key = cfg("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY missing in .streamlit/secrets.toml")
+
+    client = Groq(api_key=api_key)
+    target = LENGTHS[length_label]
+    user_prompt = (
+        f"Topic: {topic}\n"
+        f"Tone: {tone}\n"
+        f"Target audience: {audience or 'General professional audience'}\n"
+        f"Language: {language}\n"
+        f"Target length: about {target} characters (hard max {MAX_POST_CHARS}).\n"
+        f"Hashtags: add exactly {hashtags} relevant hashtags at the end.\n"
+        f"Emojis: {'use a few, sparingly' if emojis else 'do not use any emojis'}.\n"
+        f"Call to action: {'end with a short question or CTA that invites comments' if cta else 'no explicit CTA'}.\n"
+        f"Extra instructions: {extra or 'none'}"
+    )
+    completion = client.chat.completions.create(
+        model=cfg("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.8,
+        max_tokens=1200,
+    )
+    return clean_post(completion.choices[0].message.content)
+
+
+def clean_post(text: str) -> str:
+    """Strip markdown / quotes the model may add; enforce LinkedIn's limit."""
+    text = text.strip().strip('"').strip()
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)      # **bold**
+    text = re.sub(r"(?m)^#{1,6}\s+", "", text)        # markdown headings
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text[:MAX_POST_CHARS]
+
+
+# --------------------------------------------------------------------------
+# LinkedIn: publishing (Posts API)
+# --------------------------------------------------------------------------
+# LinkedIn's "little text" format treats these characters as reserved; an
+# unescaped "(" etc. can silently truncate a post. "#" is left alone so
+# hashtags still work.
+_RESERVED = r"\|{}@[]()<>*_~"
+
+
+def escape_commentary(text: str) -> str:
+    return "".join("\\" + c if c in _RESERVED else c for c in text)
+
+
+def publish_to_linkedin(text: str, visibility: str = "PUBLIC") -> str:
+    token = st.session_state.access_token
+    author = st.session_state.member_urn
+    if not token or not author:
+        raise RuntimeError("Not connected to LinkedIn.")
+
     payload = {
-        "author": author_urn,
-        "commentary": commentary,
-        "visibility": "PUBLIC",
+        "author": author,
+        "commentary": escape_commentary(text),
+        "visibility": visibility,
         "distribution": {
             "feedDistribution": "MAIN_FEED",
             "targetEntities": [],
@@ -129,259 +256,190 @@ def publish_post(
         "lifecycleState": "PUBLISHED",
         "isReshareDisabledByAuthor": False,
     }
-    return requests.post(
-        LINKEDIN_POST_URL,
-        json=payload,
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-            "Linkedin-Version": api_version,
-            "X-Restli-Protocol-Version": "2.0.0",
-        },
-        timeout=45,
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "X-Restli-Protocol-Version": "2.0.0",
+        "LinkedIn-Version": str(cfg("LINKEDIN_API_VERSION", "202511")),
+    }
+    resp = requests.post(LI_POSTS_URL, json=payload, headers=headers, timeout=30)
+    if resp.status_code == 201:
+        return resp.headers.get("x-restli-id", "")
+    if resp.status_code == 401:
+        st.session_state.access_token = None
+        st.session_state.member_urn = None
+        raise RuntimeError("LinkedIn token expired or invalid. Please log in again.")
+    raise RuntimeError(f"LinkedIn publish failed ({resp.status_code}): {resp.text}")
+
+
+def post_url(post_urn: str) -> str:
+    return f"https://www.linkedin.com/feed/update/{post_urn}/" if post_urn else ""
+
+
+def log_history(text: str, post_urn: str):
+    st.session_state.history.insert(
+        0, {"time": datetime.now().strftime("%Y-%m-%d %H:%M"), "text": text,
+            "urn": post_urn}
     )
 
 
-# Session defaults
-for key, value in {
-    "linkedin_token": None,
-    "linkedin_member": None,
-    "oauth_state": None,
-    "draft": "",
-}.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
+# --------------------------------------------------------------------------
+# UI
+# --------------------------------------------------------------------------
+handle_oauth_callback()
+ensure_member()
 
 st.title("💼 LinkedIn Post Agent")
-st.caption("Generate professional posts with Groq, review them, and publish to your LinkedIn profile.")
+st.caption("Generate posts with Groq and publish them to LinkedIn automatically.")
 
+# ---- Sidebar: connection status ------------------------------------------
 with st.sidebar:
-    st.header("API configuration")
-    groq_key = st.text_input(
-        "Groq API key",
-        value=get_secret("GROQ_API_KEY"),
-        type="password",
-        help="Create a key in the Groq Console. It is not saved by this app.",
-    )
-    groq_model = st.text_input("Groq model", value=DEFAULT_MODEL)
+    st.header("🔗 LinkedIn connection")
+    missing = [k for k in ("GROQ_API_KEY", "LINKEDIN_CLIENT_ID",
+                           "LINKEDIN_CLIENT_SECRET", "LINKEDIN_REDIRECT_URI")
+               if not cfg(k)]
+    if missing:
+        st.error("Missing secrets: " + ", ".join(missing))
+
+    if st.session_state.member_urn:
+        st.success(f"Connected as **{st.session_state.member_name}**")
+        if st.button("Log out"):
+            st.session_state.access_token = None
+            st.session_state.member_urn = None
+            st.session_state.member_name = None
+            st.rerun()
+        with st.expander("Save token (valid ~60 days)"):
+            st.caption("Paste into secrets.toml as LINKEDIN_ACCESS_TOKEN to skip login.")
+            st.code(st.session_state.access_token, language=None)
+    elif not missing:
+        st.info("Not connected.")
+        st.link_button("Log in with LinkedIn", build_login_url(), type="primary")
 
     st.divider()
-    st.subheader("LinkedIn OAuth")
-    linkedin_client_id = st.text_input(
-        "LinkedIn Client ID", value=get_secret("LINKEDIN_CLIENT_ID")
-    )
-    linkedin_client_secret = st.text_input(
-        "LinkedIn Client Secret",
-        value=get_secret("LINKEDIN_CLIENT_SECRET"),
-        type="password",
-    )
-    redirect_uri = st.text_input(
-        "OAuth Redirect URI",
-        value=get_secret("LINKEDIN_REDIRECT_URI", "http://localhost:8501"),
-        help="This exact URL must be registered in your LinkedIn app.",
-    )
-    linkedin_version = st.text_input(
-        "LinkedIn API version (YYYYMM)", value=DEFAULT_LINKEDIN_VERSION
-    )
+    visibility = st.selectbox("Post visibility", ["PUBLIC", "CONNECTIONS"])
 
-    if st.session_state.linkedin_member:
-        member = st.session_state.linkedin_member
-        st.success(
-            "Connected as "
-            + (member.get("name") or member.get("given_name") or "LinkedIn member")
-        )
-        if st.button("Disconnect LinkedIn"):
-            st.session_state.linkedin_token = None
-            st.session_state.linkedin_member = None
-            st.rerun()
-    else:
-        st.info("LinkedIn is not connected.")
-        if st.button("Connect LinkedIn", type="primary", use_container_width=True):
-            if not all([linkedin_client_id, linkedin_client_secret, redirect_uri]):
-                st.error("Enter the LinkedIn Client ID, Client Secret, and Redirect URI.")
-            else:
-                state = secrets.token_urlsafe(24)
-                st.session_state.oauth_state = state
-                params = {
-                    "response_type": "code",
-                    "client_id": linkedin_client_id,
-                    "redirect_uri": redirect_uri,
-                    "state": state,
-                    "scope": "openid profile w_member_social",
-                }
-                st.markdown(
-                    f'<meta http-equiv="refresh" content="0;url={LINKEDIN_AUTH_URL}?{urlencode(params)}">',
-                    unsafe_allow_html=True,
-                )
-                st.link_button(
-                    "Continue to LinkedIn",
-                    f"{LINKEDIN_AUTH_URL}?{urlencode(params)}",
-                    use_container_width=True,
-                )
+connected = bool(st.session_state.member_urn)
 
-# OAuth callback handling. LinkedIn redirects back to the configured app URL.
-query_params = st.query_params
-auth_code = query_params.get("code")
-returned_state = query_params.get("state")
-oauth_error = query_params.get("error")
+tab_review, tab_auto, tab_history = st.tabs(
+    ["✍️ Create & review", "🤖 Auto-post", "🕘 History"]
+)
 
-if oauth_error:
-    st.error(f"LinkedIn authorization failed: {oauth_error}")
-elif auth_code:
-    if not st.session_state.oauth_state or returned_state != st.session_state.oauth_state:
-        st.error("OAuth state validation failed. Please connect to LinkedIn again.")
-    elif not st.session_state.linkedin_token:
-        if not all([linkedin_client_id, linkedin_client_secret, redirect_uri]):
-            st.error("OAuth credentials are missing. Enter them in the sidebar and reconnect.")
-        else:
-            try:
-                token_data = exchange_code_for_token(
-                    auth_code, linkedin_client_id, linkedin_client_secret, redirect_uri
-                )
-                access_token = token_data["access_token"]
-                member_data = get_linkedin_member(access_token)
-                member_id = member_data.get("sub")
-                if not member_id:
-                    raise ValueError("LinkedIn user-info response did not include a member ID.")
-                st.session_state.linkedin_token = access_token
-                st.session_state.linkedin_member = {
-                    **member_data,
-                    "author_urn": f"urn:li:person:{member_id}",
-                }
-                st.session_state.oauth_state = None
-                st.query_params.clear()
-                st.success("LinkedIn account connected successfully.")
-                st.rerun()
-            except (requests.RequestException, KeyError, ValueError) as exc:
-                st.error(f"Could not complete LinkedIn sign-in: {exc}")
+# ---- Tab 1: manual review flow -------------------------------------------
+with tab_review:
+    left, right = st.columns(2)
 
-left, right = st.columns([1.05, 0.95], gap="large")
+    with left:
+        st.subheader("Inputs")
+        topic = st.text_area("Topic / idea", height=90,
+                             placeholder="e.g. Why code reviews make teams faster")
+        c1, c2 = st.columns(2)
+        tone = c1.selectbox("Tone", TONES, key="tone_r")
+        length_label = c2.selectbox("Length", list(LENGTHS), index=1, key="len_r")
+        audience = st.text_input("Target audience (optional)",
+                                 placeholder="e.g. engineering managers")
+        c3, c4 = st.columns(2)
+        language = c3.text_input("Language", "English", key="lang_r")
+        hashtags = c4.slider("Hashtags", 0, 8, 3, key="hash_r")
+        c5, c6 = st.columns(2)
+        emojis = c5.toggle("Use emojis", True, key="emo_r")
+        cta = c6.toggle("Add call-to-action", True, key="cta_r")
+        extra = st.text_area("Extra instructions (optional)", height=70, key="extra_r")
 
-with left:
-    st.subheader("1. Create your post")
-    topic = st.text_input(
-        "Post topic",
-        placeholder="e.g. Lessons learned from implementing customer support automation",
-    )
-    audience = st.selectbox(
-        "Target audience",
-        [
-            "Professionals and business leaders",
-            "IT and technology professionals",
-            "Customers and clients",
-            "Managers and team leaders",
-            "Entrepreneurs and founders",
-            "Students and fresh graduates",
-            "Other / general LinkedIn audience",
-        ],
-    )
-    goal = st.selectbox(
-        "Post objective",
-        [
-            "Share knowledge and practical insights",
-            "Build personal brand",
-            "Educate the audience",
-            "Share a professional achievement",
-            "Promote a product or service",
-            "Start a discussion and encourage engagement",
-            "Announce company news or an update",
-        ],
-    )
-    tone = st.selectbox(
-        "Writing tone",
-        ["Professional", "Conversational", "Thought leadership", "Inspirational", "Educational", "Friendly"],
-    )
-    length = st.select_slider(
-        "Post length",
-        options=["Short (under 100 words)", "Medium (100–180 words)", "Long (180–280 words)"],
-        value="Medium (100–180 words)",
-    )
-    call_to_action = st.text_input(
-        "Call to action (optional)",
-        placeholder="e.g. What has worked for your team?",
-    )
-    extra_context = st.text_area(
-        "Extra details or points to include (optional)",
-        placeholder="Add facts, project details, key messages, or context. Avoid sharing confidential information.",
-        height=110,
-    )
-    add_hashtags = st.checkbox("Add relevant hashtags", value=True)
-
-    if st.button("✨ Generate LinkedIn Post", type="primary", use_container_width=True):
-        if not groq_key:
-            st.error("Enter your Groq API key in the sidebar.")
-        else:
-            try:
-                with st.spinner("Writing your LinkedIn post..."):
+        if st.button("✨ Generate post", type="primary", disabled=not topic.strip()):
+            with st.spinner("Writing with Groq..."):
+                try:
                     st.session_state.draft = generate_post(
-                        groq_key,
-                        groq_model,
-                        topic,
-                        audience,
-                        goal,
-                        tone,
-                        length,
-                        call_to_action,
-                        add_hashtags,
-                        extra_context,
-                    )
-                st.success("Your draft is ready. Review and edit it before publishing.")
-            except Exception as exc:
-                st.error(f"Post generation failed: {exc}")
+                        topic, tone, audience, length_label, language,
+                        hashtags, emojis, cta, extra)
+                except Exception as e:
+                    st.error(f"Generation failed: {e}")
 
-with right:
-    st.subheader("2. Preview and edit")
-    st.caption("The text below is editable. Nothing is published until you press Publish.")
-    st.session_state.draft = st.text_area(
-        "LinkedIn post text",
-        value=st.session_state.draft,
-        height=390,
-        placeholder="Your generated post will appear here. You can also write or paste your own post.",
-        label_visibility="collapsed",
-    )
-    st.caption(f"Characters: {len(st.session_state.draft)}")
-    st.caption(f"Words: {len(st.session_state.draft.split())}")
+    with right:
+        st.subheader("Edit & preview")
+        st.text_area("Draft (editable)", key="draft", height=320)
+        n = len(st.session_state.draft)
+        st.caption(f"{n} / {MAX_POST_CHARS} characters")
+        if n > MAX_POST_CHARS:
+            st.error("Over LinkedIn's 3,000 character limit.")
 
-    connected = bool(st.session_state.linkedin_token and st.session_state.linkedin_member)
-    if not connected:
-        st.warning("Connect your LinkedIn account in the sidebar before publishing.")
-    if st.button(
-        "🚀 Publish to LinkedIn",
-        type="primary",
-        use_container_width=True,
-        disabled=(not connected or not st.session_state.draft.strip()),
-    ):
-        if not linkedin_version.isdigit() or len(linkedin_version) != 6:
-            st.error("LinkedIn API version must use YYYYMM format, for example 202609.")
-        else:
+        if st.session_state.draft.strip():
+            with st.container(border=True):
+                st.markdown(f"**{st.session_state.member_name or 'You'}**  \n"
+                            f"<small>Just now · 🌐 {visibility.title()}</small>",
+                            unsafe_allow_html=True)
+                st.text(st.session_state.draft)
+
+        confirm = st.checkbox("I reviewed this post and want to publish it")
+        if st.button("🚀 Publish to LinkedIn",
+                     disabled=not (connected and confirm
+                                   and st.session_state.draft.strip()
+                                   and n <= MAX_POST_CHARS)):
+            with st.spinner("Publishing..."):
+                try:
+                    urn = publish_to_linkedin(st.session_state.draft, visibility)
+                    log_history(st.session_state.draft, urn)
+                    st.success("Published!")
+                    if urn:
+                        st.link_button("View on LinkedIn", post_url(urn))
+                except Exception as e:
+                    st.error(str(e))
+        if not connected:
+            st.caption("Log in with LinkedIn (sidebar) to enable publishing.")
+
+# ---- Tab 2: fully automatic ----------------------------------------------
+with tab_auto:
+    st.subheader("One-click: generate and publish")
+    st.warning("This publishes immediately with no review step. "
+               "Use topics and settings you trust.")
+
+    topics_raw = st.text_area(
+        "Topic pool (one per line, a random one is used each run)", height=140,
+        placeholder="Lessons from my first year as a team lead\n"
+                    "3 mistakes juniors make in code reviews\n"
+                    "Why documentation is a career skill")
+    a1, a2 = st.columns(2)
+    a_tone = a1.selectbox("Tone", TONES, key="tone_a")
+    a_len = a2.selectbox("Length", list(LENGTHS), index=1, key="len_a")
+    a_aud = st.text_input("Target audience (optional)", key="aud_a")
+    a3, a4, a5, a6 = st.columns(4)
+    a_lang = a3.text_input("Language", "English", key="lang_a")
+    a_hash = a4.slider("Hashtags", 0, 8, 3, key="hash_a")
+    a_emo = a5.toggle("Emojis", True, key="emo_a")
+    a_cta = a6.toggle("CTA", True, key="cta_a")
+    a_extra = st.text_area("Extra instructions (optional)", height=70, key="extra_a")
+
+    topics = [t.strip() for t in topics_raw.splitlines() if t.strip()]
+    ack = st.checkbox("I understand this will post to my LinkedIn immediately")
+
+    if st.button("🤖 Generate & Publish now", type="primary",
+                 disabled=not (connected and topics and ack)):
+        chosen = random.choice(topics)
+        with st.status(f"Topic: {chosen}", expanded=True) as status:
             try:
-                with st.spinner("Publishing to LinkedIn..."):
-                    response = publish_post(
-                        st.session_state.linkedin_token,
-                        st.session_state.linkedin_member["author_urn"],
-                        st.session_state.draft.strip(),
-                        linkedin_version,
-                    )
-                if response.status_code in (200, 201):
-                    post_id = response.headers.get("x-restli-id", "Created (post ID not returned)")
-                    st.success("Your LinkedIn post was published successfully.")
-                    st.code(post_id)
-                else:
-                    st.error(f"LinkedIn returned HTTP {response.status_code}.")
-                    try:
-                        st.json(response.json())
-                    except ValueError:
-                        st.code(response.text)
-            except requests.RequestException as exc:
-                st.error(f"Publishing request failed: {exc}")
+                st.write("Generating post with Groq...")
+                text = generate_post(chosen, a_tone, a_aud, a_len, a_lang,
+                                     a_hash, a_emo, a_cta, a_extra)
+                st.write("Publishing to LinkedIn...")
+                urn = publish_to_linkedin(text, visibility)
+                log_history(text, urn)
+                status.update(label="Published ✅", state="complete")
+                st.text(text)
+                if urn:
+                    st.link_button("View on LinkedIn", post_url(urn))
+            except Exception as e:
+                status.update(label="Failed ❌", state="error")
+                st.error(str(e))
+    if not connected:
+        st.caption("Log in with LinkedIn (sidebar) first.")
 
-st.divider()
-st.caption(
-    "Security note: This starter app keeps the LinkedIn access token in Streamlit session state "
-    "and does not store it in a database. Use HTTPS in deployment, keep API secrets out of source "
-    "control, and configure the exact OAuth redirect URL in your LinkedIn Developer app."
-)
-st.caption(
-    "This version publishes text-only posts to a personal LinkedIn profile. "
-    "Company-page publishing and image/video uploads are not included."
-)
+# ---- Tab 3: history -------------------------------------------------------
+with tab_history:
+    if not st.session_state.history:
+        st.info("Nothing published in this session yet.")
+    for item in st.session_state.history:
+        with st.container(border=True):
+            st.caption(item["time"])
+            st.text(item["text"])
+            if item["urn"]:
+                st.link_button("Open post", post_url(item["urn"]),
+                               key=f"h_{item['urn']}")
