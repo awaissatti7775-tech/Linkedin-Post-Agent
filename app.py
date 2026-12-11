@@ -293,20 +293,51 @@ def publish_to_linkedin(text: str, visibility: str = "PUBLIC") -> str:
         "lifecycleState": "PUBLISHED",
         "isReshareDisabledByAuthor": False,
     }
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "X-Restli-Protocol-Version": "2.0.0",
-        "LinkedIn-Version": str(cfg("LINKEDIN_API_VERSION", "202511")),
-    }
-    resp = requests.post(LI_POSTS_URL, json=payload, headers=headers, timeout=30)
-    if resp.status_code == 201:
-        return resp.headers.get("x-restli-id", "")
-    if resp.status_code == 401:
-        st.session_state.access_token = None
-        st.session_state.member_urn = None
-        raise RuntimeError("LinkedIn token expired or invalid. Please log in again.")
-    raise RuntimeError(f"LinkedIn publish failed ({resp.status_code}): {resp.text}")
+    # LinkedIn retires each API version after ~1 year (HTTP 426 NONEXISTENT_VERSION).
+    # Try the remembered/configured version first, then recent monthly versions.
+    versions = []
+    for v in [st.session_state.get("li_version"), cfg("LINKEDIN_API_VERSION")] + recent_versions():
+        if v and str(v) not in versions:
+            versions.append(str(v))
+
+    last_resp = None
+    for version in versions:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-Restli-Protocol-Version": "2.0.0",
+            "LinkedIn-Version": version,
+        }
+        resp = requests.post(LI_POSTS_URL, json=payload, headers=headers, timeout=30)
+        if resp.status_code == 426:  # version not active -> try the next one
+            last_resp = resp
+            continue
+        if resp.status_code == 201:
+            st.session_state.li_version = version
+            return resp.headers.get("x-restli-id", "")
+        if resp.status_code == 401:
+            st.session_state.access_token = None
+            st.session_state.member_urn = None
+            raise RuntimeError("LinkedIn token expired or invalid. Please log in again.")
+        raise RuntimeError(f"LinkedIn publish failed ({resp.status_code}): {resp.text}")
+
+    raise RuntimeError(
+        "No active LinkedIn API version found. Set LINKEDIN_API_VERSION in secrets to a "
+        f"current YYYYMM version. Last response: {last_resp.text if last_resp else 'n/a'}"
+    )
+
+
+def recent_versions(n: int = 8) -> list:
+    """Monthly version strings (YYYYMM), newest first, starting last month."""
+    now = datetime.now()
+    y, m = now.year, now.month
+    out = []
+    for _ in range(n):
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+        out.append(f"{y}{m:02d}")
+    return out
 
 
 def post_url(post_urn: str) -> str:
