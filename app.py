@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 
 import requests
 import streamlit as st
-from groq import Groq
+from groq import Groq, NotFoundError
 
 # --------------------------------------------------------------------------
 # Config
@@ -33,6 +33,14 @@ LI_USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 LI_POSTS_URL = "https://api.linkedin.com/rest/posts"
 LI_SCOPES = "openid profile w_member_social"
 MAX_POST_CHARS = 3000
+
+# Tried in order if the configured GROQ_MODEL is missing or retired.
+FALLBACK_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+]
 
 TONES = [
     "Professional",
@@ -204,16 +212,45 @@ def generate_post(topic, tone, audience, length_label, language, hashtags, emoji
         f"Call to action: {'end with a short question or CTA that invites comments' if cta else 'no explicit CTA'}.\n"
         f"Extra instructions: {extra or 'none'}"
     )
-    completion = client.chat.completions.create(
-        model=cfg("GROQ_MODEL", "llama-3.3-70b-versatile"),
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.8,
-        max_tokens=1200,
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    # Try the remembered/configured model first, then fall back if Groq has
+    # retired it (404 model_not_found).
+    candidates = []
+    for m in [st.session_state.get("groq_model"), cfg("GROQ_MODEL")] + FALLBACK_MODELS:
+        if m and m not in candidates:
+            candidates.append(m)
+
+    last_error = None
+    for model in candidates:
+        try:
+            kwargs = {}
+            if model.startswith("openai/gpt-oss"):
+                # Reasoning models spend tokens thinking; keep it light.
+                kwargs["extra_body"] = {"reasoning_effort": "low"}
+            completion = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.8,
+                max_tokens=4000,
+                **kwargs,
+            )
+            text = (completion.choices[0].message.content or "").strip()
+            if not text:
+                last_error = RuntimeError(f"Model {model} returned an empty reply.")
+                continue
+            st.session_state.groq_model = model  # remember what worked
+            return clean_post(text)
+        except NotFoundError as e:
+            last_error = e
+            continue
+    raise RuntimeError(
+        "No working Groq model found. Check console.groq.com/docs/models and set "
+        f"GROQ_MODEL in secrets. Last error: {last_error}"
     )
-    return clean_post(completion.choices[0].message.content)
 
 
 def clean_post(text: str) -> str:
