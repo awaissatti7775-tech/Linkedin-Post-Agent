@@ -2,11 +2,11 @@ name: Scheduled LinkedIn post
 
 on:
   schedule:
-    - cron: "0 * * * *"
-  workflow_dispatch:
+    - cron: "0 * * * *"      # every hour; posts go out within the hour of their scheduled time
+  workflow_dispatch:          # lets you run it manually from the Actions tab
 
 permissions:
-  contents: write
+  contents: write             # needed to save post status back to schedule.csv
 
 concurrency: linkedin-post
 
@@ -32,6 +32,9 @@ jobs:
           NICHE: "software development and AI"
           LANGUAGE: "English"
           HASHTAGS: "3"
+          PERSONA: "A Python and AI developer based in Pakistan who shares practical insights for developers and students."
+          # Optional: TRUE facts the AI may mention. Leave empty to forbid personal claims.
+          REAL_EXPERIENCES: ""
 
       - name: Save status to schedule.csv
         if: always()
