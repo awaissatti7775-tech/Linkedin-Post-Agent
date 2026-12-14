@@ -1,0 +1,42 @@
+name: Scheduled LinkedIn post
+
+on:
+  schedule:
+    - cron: "0 * * * *"      # every hour; posts go out within the hour of their scheduled time
+  workflow_dispatch:          # lets you run it manually from the Actions tab
+
+permissions:
+  contents: write             # needed to save post status back to schedule.csv
+
+concurrency: linkedin-post
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install groq requests
+
+      - name: Generate and publish due post
+        run: python scheduler.py
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          LINKEDIN_ACCESS_TOKEN: ${{ secrets.LINKEDIN_ACCESS_TOKEN }}
+          LINKEDIN_API_VERSION: "202609"
+          TIMEZONE: "Asia/Karachi"
+          NICHE: "software development and AI"
+          LANGUAGE: "English"
+          HASHTAGS: "3"
+
+      - name: Save status to schedule.csv
+        if: always()
+        run: |
+          git config user.name "linkedin-agent"
+          git config user.email "linkedin-agent@users.noreply.github.com"
+          git add schedule.csv
+          git diff --cached --quiet || (git commit -m "Update post status" && git push)

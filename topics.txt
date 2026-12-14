@@ -1,0 +1,11 @@
+# One topic per line. Lines starting with # are ignored.
+3 tasks I stopped doing manually after adding AI to my workflow
+The biggest mistake teams make when adopting AI at work
+How to write better prompts: a simple 4-part framework
+What I learned building my first app with an LLM API
+The one skill that mattered more than any technology early in my career
+Why side projects are the best resume you can build
+Why code reviews build trust when done right
+Why documentation is a career skill
+How small automations save hours every week
+5 lessons from a project that failed
