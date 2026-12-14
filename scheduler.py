@@ -14,6 +14,8 @@ Environment variables
   LINKEDIN_API_VERSION  optional (default 202609; newer ones are tried on 426)
   TIMEZONE              default Asia/Karachi
   NICHE                 used to invent topics when a row has none
+  PERSONA               who you are (shapes the voice; no invented experiences)
+  REAL_EXPERIENCES      optional TRUE facts the AI may mention (projects, skills, years)
   LANGUAGE, HASHTAGS, VISIBILITY, DRY_RUN=1 (generate only, don't publish)
 """
 
@@ -35,6 +37,10 @@ MAX_LATE_HOURS = 48  # rows older than this are marked "missed", not posted
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Karachi"))
 NICHE = os.getenv("NICHE", "software development and AI")
 LANGUAGE = os.getenv("LANGUAGE", "English")
+PERSONA = os.getenv(
+    "PERSONA",
+    "A software developer who shares practical, honest insights about software development and AI.")
+REAL_EXPERIENCES = os.getenv("REAL_EXPERIENCES", "").strip()
 HASHTAGS = int(os.getenv("HASHTAGS", "3"))
 VISIBILITY = os.getenv("VISIBILITY", "PUBLIC")
 DRY_RUN = os.getenv("DRY_RUN") == "1"
@@ -57,6 +63,8 @@ Structure:
 Rules:
 - Plain text only. No markdown, no **bold**, no # headings. Use "•" or "-" for lists.
 - Be specific and concrete. Never invent statistics, quotes, clients, or personal facts.
+- AUTHENTICITY: do NOT claim first-person experiences, projects, jobs, employers, results, or numbers ("I built...", "I stopped...", "my team saw...") unless they appear under REAL EXPERIENCES. Write from general knowledge and observation instead, using "you", "teams", "developers", or "a common pattern is...". First-person OPINIONS are fine ("I think", "in my view").
+- If the topic is worded as a personal story ("what I learned", "I stopped"), reframe it into a general insight without claiming the experience.
 - Avoid clichés: "I'm thrilled to announce", "in today's fast-paced world", "game-changer", "unlock", "delve", "leverage".
 - Sound like a person talking to a colleague: simple words, varied sentence length, no hype.
 - Output ONLY the post text. No preface, no explanation, no surrounding quotes."""
@@ -90,7 +98,8 @@ def make_topic(client: Groq, recent: list) -> str:
     avoid = "\n".join(f"- {t}" for t in recent[-15:]) or "- (none yet)"
     prompt = (
         f"Suggest ONE specific, fresh LinkedIn post topic for a professional in: {NICHE}.\n"
-        f"It must be a concrete angle (a lesson, mistake, framework, or opinion), not a broad subject.\n"
+        f"It must be a concrete angle (a framework, common mistake, how-to, or opinion), not a broad subject.\n"
+        "Word it so it does NOT depend on personal experience (avoid 'what I learned' or 'my first...').\n"
         f"Do not repeat or closely resemble these recent topics:\n{avoid}\n"
         "Output only the topic as one line, no quotes."
     )
@@ -100,6 +109,9 @@ def make_topic(client: Groq, recent: list) -> str:
 
 def make_post(client: Groq, topic: str, tone: str, audience: str) -> str:
     prompt = (
+        f"Author persona: {PERSONA}\n"
+        f"REAL EXPERIENCES (the only personal facts you may mention): "
+        f"{REAL_EXPERIENCES or 'none - do not claim any personal experience'}\n"
         f"Topic: {topic}\n"
         f"Tone: {tone or 'Professional'}\n"
         f"Target audience: {audience or 'General professional audience'}\n"
