@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install groq requests
+      - run: pip install groq requests pillow.
 
       - name: Generate and publish due post
         run: python scheduler.py
@@ -35,6 +35,10 @@ jobs:
           PERSONA: "A Python and AI developer based in Pakistan who shares practical insights for developers and students."
           # Optional: TRUE facts the AI may mention. Leave empty to forbid personal claims.
           REAL_EXPERIENCES: ""
+          IMAGE_MODE: "card"
+          IMAGE_LAYOUT: "auto"
+          AUTHOR_NAME: "Awais Shahid Satti"
+          ACCENT_COLOR: "#FFB703"
 
       - name: Save status to schedule.csv
         if: always()
