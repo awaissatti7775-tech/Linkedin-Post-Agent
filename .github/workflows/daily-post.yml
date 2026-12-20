@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install groq requests pillow.
+      - run: pip install groq requests pillow
 
       - name: Generate and publish due post
         run: python scheduler.py
