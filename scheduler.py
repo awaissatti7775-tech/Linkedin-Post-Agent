@@ -16,7 +16,12 @@ Environment variables
   NICHE                 used to invent topics when a row has none
   PERSONA               who you are (shapes the voice; no invented experiences)
   REAL_EXPERIENCES      optional TRUE facts the AI may mention (projects, skills, years)
-  LANGUAGE, HASHTAGS, VISIBILITY, DRY_RUN=1 (generate only, don't publish)
+  IMAGE_MODE            card (default) | photo | none
+  IMAGE_LAYOUT          auto (default) | flow | compare | list
+  AUTHOR_NAME           name shown in the image footer
+  ACCENT_COLOR          hex colour for the card, e.g. #FFB703
+  PEXELS_API_KEY        only for IMAGE_MODE=photo (free at pexels.com/api)
+  LANGUAGE, HASHTAGS, VISIBILITY, DRY_RUN=1 (generate only; saves preview.png)
 """
 
 import csv
@@ -28,6 +33,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 from groq import Groq, NotFoundError
+
+import visuals
 
 SCHEDULE_FILE = "schedule.csv"
 FIELDS = ["datetime", "topic", "tone", "audience", "status", "post_url"]
@@ -44,6 +51,11 @@ REAL_EXPERIENCES = os.getenv("REAL_EXPERIENCES", "").strip()
 HASHTAGS = int(os.getenv("HASHTAGS", "3"))
 VISIBILITY = os.getenv("VISIBILITY", "PUBLIC")
 DRY_RUN = os.getenv("DRY_RUN") == "1"
+IMAGE_MODE = os.getenv("IMAGE_MODE", "card").strip().lower()
+AUTHOR_NAME = os.getenv("AUTHOR_NAME", "")
+ACCENT_COLOR = os.getenv("ACCENT_COLOR", "#FFB703")
+PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "")
+IMAGE_LAYOUT = os.getenv("IMAGE_LAYOUT", "auto").strip().lower()
 
 FALLBACK_MODELS = [
     "openai/gpt-oss-120b",
@@ -160,7 +172,33 @@ def member_urn(token: str) -> str:
     return f"urn:li:person:{r.json()['sub']}"
 
 
-def publish(token: str, author: str, text: str) -> str:
+def upload_image(token: str, author: str, png: bytes, headers: dict) -> str:
+    """Two-step LinkedIn image upload. Returns the image URN (urn:li:image:...)."""
+    r = requests.post(
+        "https://api.linkedin.com/rest/images?action=initializeUpload",
+        json={"initializeUploadRequest": {"owner": author}},
+        headers=headers, timeout=30)
+    if r.status_code == 426:
+        raise VersionInactive(r.text)
+    if r.status_code == 401:
+        raise TokenExpired("LinkedIn token expired. Log in again and update the secret.")
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"image init failed ({r.status_code}): {r.text}")
+    value = r.json()["value"]
+    up = requests.put(value["uploadUrl"], data=png, timeout=90,
+                      headers={"Authorization": f"Bearer {token}",
+                               "Content-Type": "application/octet-stream"})
+    if up.status_code not in (200, 201):
+        raise RuntimeError(f"image upload failed ({up.status_code}): {up.text[:200]}")
+    return value["image"]
+
+
+class VersionInactive(Exception):
+    pass
+
+
+def publish(token: str, author: str, text: str, image=None) -> str:
+    """image = (png_bytes, alt_text, title) or None. A failed image never blocks the post."""
     payload = {
         "author": author,
         "commentary": escape_commentary(text),
@@ -174,14 +212,31 @@ def publish(token: str, author: str, text: str) -> str:
     for v in [os.getenv("LINKEDIN_API_VERSION", "202609")] + recent_versions():
         if v not in versions:
             versions.append(v)
+    image_urn = None
     last = None
     for v in versions:
-        r = requests.post(
-            "https://api.linkedin.com/rest/posts", json=payload, timeout=30,
-            headers={"Authorization": f"Bearer {token}",
-                     "Content-Type": "application/json",
-                     "X-Restli-Protocol-Version": "2.0.0",
-                     "LinkedIn-Version": v})
+        headers = {"Authorization": f"Bearer {token}",
+                   "Content-Type": "application/json",
+                   "X-Restli-Protocol-Version": "2.0.0",
+                   "LinkedIn-Version": v}
+        if image and not image_urn:
+            try:
+                image_urn = upload_image(token, author, image[0], headers)
+                print("Image uploaded:", image_urn)
+            except VersionInactive as e:
+                last = e
+                continue
+            except TokenExpired:
+                raise
+            except Exception as e:
+                print(f"WARNING: image skipped, posting text only ({e})")
+                image = None
+        body = dict(payload)
+        if image_urn:
+            body["content"] = {"media": {"title": image[2][:200], "id": image_urn,
+                                         "altText": image[1][:4000]}}
+        r = requests.post("https://api.linkedin.com/rest/posts", json=body,
+                          headers=headers, timeout=30)
         if r.status_code == 426:
             last = r
             continue
@@ -190,7 +245,7 @@ def publish(token: str, author: str, text: str) -> str:
         if r.status_code == 401:
             raise TokenExpired("LinkedIn token expired. Log in again and update the secret.")
         raise RuntimeError(f"LinkedIn publish failed ({r.status_code}): {r.text}")
-    raise RuntimeError(f"No active LinkedIn API version. Last: {last.text if last else 'n/a'}")
+    raise RuntimeError(f"No active LinkedIn API version. Last: {getattr(last, 'text', last) or 'n/a'}")
 
 
 # ------------------------------------------------------------ Schedule ----
@@ -254,12 +309,26 @@ def main() -> int:
         text = make_post(client, topic, target["tone"], target["audience"])
         print("---\n" + text + "\n---")
 
+        image = None
+        if IMAGE_MODE != "none":
+            try:
+                image = visuals.build_image(
+                    lambda m, t: chat(client, m, t), text, topic, IMAGE_MODE,
+                    AUTHOR_NAME, ACCENT_COLOR, PEXELS_API_KEY, IMAGE_LAYOUT)
+                print(f"Image ready ({IMAGE_MODE}): {image[2]}")
+            except Exception as e:
+                print(f"WARNING: image skipped, posting text only ({e})")
+
         if DRY_RUN:
+            if image:
+                with open("preview.png", "wb") as f:
+                    f.write(image[0])
+                print("Saved preview.png")
             print("DRY_RUN=1: not publishing.")
             return 0
 
         token = os.environ["LINKEDIN_ACCESS_TOKEN"]
-        urn = publish(token, member_urn(token), text)
+        urn = publish(token, member_urn(token), text, image)
         target["status"] = f"posted {now:%Y-%m-%d %H:%M}"
         target["post_url"] = f"https://www.linkedin.com/feed/update/{urn}/" if urn else ""
         print("Published:", target["post_url"])
